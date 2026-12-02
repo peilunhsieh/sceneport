@@ -5,7 +5,9 @@ Blender's exporter), in meters unless `meters_per_unit` says otherwise. Skinned 
 joint transforms and blend shapes at their default weights; skins, blend shapes
 and animation themselves can't be stored (a warning says so). Polygons keep
 their size; normals (`vn`) and the first UV set (`vt`) keep their indexed,
-per-corner form (`f v/vt/vn`), so UV seams and vertex order survive.
+per-corner form (`f v/vt/vn`), so UV seams and vertex order survive. Loose
+edges (Mesh.edges) are `l` lines: edges that follow on from each other in order
+(each starting where the one before ended) share one line strip `l a b c ...`.
 
 Materials: the node's material slots are written to an MTL file next to the OBJ
 (same name, see mtl.py), referenced with `mtllib`; faces switch material with
@@ -13,7 +15,7 @@ Materials: the node's material slots are written to an MTL file next to the OBJ
 Blender does.
 
 Reading: one Node + Mesh per `o` group (or per `g` group if the file has no
-`o`). Normals indexed like the vertices come back per vertex, others per corner.
+`o`); `l` lines become loose edges between consecutive vertices. Normals indexed like the vertices come back per vertex, others per corner.
 OBJ has no units or axes; the Scene defaults (meters, Y up) are used.
 Materials come from the `mtllib` files (plus an MTL file with the OBJ's name, as
 Blender does); `usemtl` sets the material of the faces that follow, carrying
@@ -33,7 +35,7 @@ from numpy.typing import NDArray
 
 from ..scene.types import Mesh, Node, Primvar, Scene
 from ..scene.material import Material
-from .export import mesh_in_world, unit_scale, warn_dropped
+from .export import edge_strips, mesh_in_world, unit_scale, warn_dropped
 from .mtl import load_library, material_block
 
 
@@ -81,7 +83,8 @@ def save(
         slots = _slot_names(node.materials, names, used) if materials else []
         slot_of_face = mesh.material_indices if mesh.material_indices is not None else np.zeros(mesh.n_faces, dtype=np.int32)
         current = None
-        for f, face in enumerate(np.split(corners, np.cumsum(mesh.face_vertex_counts)[:-1])):
+        faces = np.split(corners, np.cumsum(mesh.face_vertex_counts)[:-1]) if mesh.n_faces else []  # split gives one empty piece for none
+        for f, face in enumerate(faces):
             if slots:
                 slot = int(slot_of_face[f])
                 name = slots[slot] if slot < len(slots) else ""
@@ -89,6 +92,8 @@ def save(
                     lines.append(f"usemtl {name}".rstrip())
                     current = name
             lines.append("f " + " ".join(face))
+        if mesh.edges is not None and len(mesh.edges):
+            lines += ["l " + " ".join((strip + 1 + offsets[0]).astype(str)) for strip in edge_strips(mesh.edges)]
         offsets += [len(vertices), len(uv_values), len(normal_values)]
     if used:  # only materials that some node uses; the MTL file sits next to the OBJ
         lines.insert(1, f"mtllib {path.with_suffix('.mtl').name}")
@@ -138,11 +143,11 @@ def _indexed_corners(mesh: Mesh, primvar: Primvar | None) -> tuple[NDArray, NDAr
 def load(path: str | os.PathLike) -> Scene:
     path = Path(path)
     positions, uvs, normals = [], [], []
-    # (name, faces of (v, vt, vn), material name of each face or None)
-    groups: list[tuple[str, list[list[tuple[int, int, int]]], list[str | None]]] = []
+    # (name, faces of (v, vt, vn), material name of each face or None, line strips of v)
+    groups: list[tuple[str, list[list[tuple[int, int, int]]], list[str | None], list[list[int]]]] = []
     libraries: list[str] = []
     has_objects = False
-    faces, face_materials, material = None, None, None
+    faces, face_materials, strips, material = None, None, None, None
     for raw in path.read_text(errors="replace").splitlines():
         parts = raw.split("#", 1)[0].split()
         if not parts:
@@ -157,15 +162,18 @@ def load(path: str | os.PathLike) -> Scene:
         elif key == "o" or (key == "g" and not has_objects):
             has_objects = has_objects or key == "o"
             name = " ".join(parts[1:]) or "mesh"
-            if faces is not None and not faces:  # an empty group directly before this one: rename it
-                groups[-1] = (name, faces, face_materials)
+            if faces is not None and not faces and not strips:  # an empty group directly before this one: rename it
+                groups[-1] = (name, faces, face_materials, strips)
             else:
-                faces, face_materials = [], []
-                groups.append((name, faces, face_materials))
-        elif key == "f":
+                faces, face_materials, strips = [], [], []
+                groups.append((name, faces, face_materials, strips))
+        elif key in ("f", "l"):
             if faces is None:
-                faces, face_materials = [], []
-                groups.append((path.stem, faces, face_materials))
+                faces, face_materials, strips = [], [], []
+                groups.append((path.stem, faces, face_materials, strips))
+            if key == "l":
+                strips.append([_corner(token, (len(positions), 0, 0))[0] for token in parts[1:]])
+                continue
             counts = (len(positions), len(uvs), len(normals))
             faces.append([_corner(token, counts) for token in parts[1:]])
             face_materials.append(material)
@@ -179,9 +187,9 @@ def load(path: str | os.PathLike) -> Scene:
     positions, uvs, normals = (np.array(a, dtype=np.float64).reshape(-1, n) for a, n in ((positions, 3), (uvs, 2), (normals, 3)))
     scene = Scene()
     materials = _load_libraries(path, libraries)
-    for name, group_faces, group_materials in groups:
-        if group_faces:
-            node = scene.add(Node(name, mesh=_group_mesh(name, group_faces, positions, uvs, normals)))
+    for name, group_faces, group_materials, group_strips in groups:
+        if group_faces or group_strips:
+            node = scene.add(Node(name, mesh=_group_mesh(name, group_faces, group_strips, positions, uvs, normals)))
             _assign_slots(node, group_materials, materials)
     scene.materials = list(materials.values())
     return scene
@@ -228,16 +236,19 @@ def _corner(token: str, counts: tuple[int, int, int]) -> tuple[int, int, int]:
     return tuple(out)
 
 
-def _group_mesh(name: str, faces, positions, uvs, normals) -> Mesh:
+def _group_mesh(name: str, faces, strips, positions, uvs, normals) -> Mesh:
     counts = np.array([len(f) for f in faces], dtype=np.int32)
     corners = np.array([c for f in faces for c in f], dtype=np.int64).reshape(-1, 3)
-    used, local = np.unique(corners[:, 0], return_inverse=True)  # this group's vertices, in file order
-    mesh = Mesh(name, positions[used], counts, local.reshape(-1))
+    # Each strip's consecutive vertex pairs, as edges.
+    edges = np.array([(a, b) for strip in strips for a, b in zip(strip, strip[1:])], dtype=np.int64).reshape(-1, 2)
+    used = np.unique(np.concatenate([corners[:, 0], edges.reshape(-1)]))  # this group's vertices, in file order
+    local = np.searchsorted(used, corners[:, 0])
+    mesh = Mesh(name, positions[used], counts, local, edges=np.searchsorted(used, edges) if strips else None)
 
-    if (corners[:, 1] >= 0).all() and len(uvs):
+    if len(corners) and (corners[:, 1] >= 0).all() and len(uvs):
         values, index = np.unique(corners[:, 1], return_inverse=True)
         mesh.uvs["UVMap"] = Primvar(uvs[values], "faceVarying", index.reshape(-1))
-    if (corners[:, 2] >= 0).all() and len(normals):
+    if len(corners) and (corners[:, 2] >= 0).all() and len(normals):
         by_vertex = np.full(len(used), -1)
         by_vertex[local.reshape(-1)] = corners[:, 2]
         if np.array_equal(by_vertex[local.reshape(-1)], corners[:, 2]):  # one normal per vertex

@@ -69,6 +69,9 @@ clip.light_at(light_node, times)         # [Light] per time; e.g. "light:intensi
 mesh.vertex_groups                       # {name: (N,) float32 weights}, 0 = not in the group
 mesh.vertex_group("skin")                # indices of the vertices with weight > 0
 
+# Loose edges (all formats): lines not part of a face, e.g. hair strands' segments
+mesh.edges                               # (E, 2) vertex index pairs, or None
+
 # Materials (USD and FBX): generic shading node graphs
 node.materials                           # the node's material slots
 mesh.material_indices                    # (F,) slot of each face, or None = slot 0
@@ -238,6 +241,12 @@ them as they are, e.g. for Maya).
 For PLY, `sceneport.save(scene, "x.ply", uvs="vertex")` writes per-vertex UVs
 that Blender reads (splitting vertices at UV seams); the default per-corner UVs
 are lossless but only MeshLab-style readers see them; `uvs=None` leaves UVs out.
+Loose edges (`Mesh.edges`) are written and read as PLY's `edge` element
+(`vertex1`/`vertex2`, as Blender's exporter writes and its importer reads; it
+drops faces with fewer than 3 vertices), as OBJ `l` line strips (edges that follow
+on from each other share one `l a b c ...`), as loose edges in .blend, as 2-vertex polygons in FBX (Blender's
+way, with an `Edges` array), and as linear `BasisCurves` in USD (one curve per strip; beside the mesh
+prim when it also has faces), which Blender imports as hair curves.
 3D Gaussian splat PLYs (the 3DGS reference layout, as written by most splatting
 tools) are read as `Node.splats`, decoded to physical scales, opacities and unit
 quaternions, with extra per-splat properties kept in `splats.attributes`; a

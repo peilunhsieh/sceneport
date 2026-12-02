@@ -38,7 +38,7 @@ from ...scene.types import Node
 from ..export import texture_path
 from .binary.node import FBXNode, Prop
 from .document import NAME_SEP, FBXDocument, FBXObject, Properties70, Property
-from .layers import _value
+from .layers import _value, polygon_sizes
 
 SHADING_MODELS = {"phong": "FbxSurfacePhong", "lambert": "FbxSurfaceLambert"}
 TEXTURE_KINDS = {"Texture": "FbxFileTexture", "LayeredTexture": "FbxLayeredTexture"}
@@ -63,6 +63,10 @@ def read_material_indices(geom: FBXObject, n_faces: int) -> NDArray[np.int32] | 
     mapping = _value(layer, "MappingInformationType", "AllSame")
     if mapping == "AllSame" or len(values) == 1:
         return None if not len(values) or values[0] == 0 else np.full(n_faces, max(values[0], 0), dtype=np.int32)
+    if mapping == "ByPolygon" and len(values) != n_faces:  # with loose edges' 2-vertex polygons: drop theirs
+        sizes = polygon_sizes(geom)
+        if len(values) == len(sizes):
+            values = values[sizes != 2]
     if mapping != "ByPolygon" or len(values) != n_faces:
         warnings.warn(f"{geom.name}: material layer with mapping {mapping!r} and {len(values)} values for {n_faces} faces ignored")
         return None

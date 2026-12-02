@@ -4,6 +4,9 @@ Writing: one mesh per file, so several meshes are joined (world space, like
 Blender's exporter, in meters unless `meters_per_unit` says otherwise), with a warning. Binary little-endian by default
 (`ascii=True` for text), float32 coordinates (`double=True` for float64).
 Vertices carry x/y/z and per-vertex normals; faces carry `vertex_indices`.
+Loose edges (Mesh.edges) are an `edge` element with `vertex1`/`vertex2`, the
+layout Blender's PLY exporter writes and its importer reads (it drops faces
+with fewer than 3 vertices, so lines need edges).
 UVs (`uvs=`):
   "corner" (default): a per-face `texcoord` list (u0 v0 u1 v1 ..., the MeshLab
       convention). Lossless and keeps the vertices, but Blender ignores it.
@@ -86,7 +89,7 @@ def save(
     write_normals = all(with_normals)
 
     per_vertex_uvs = uvs == "vertex" and any(with_uvs)
-    vertices, counts, indices, normals, corner_uvs, vertex_uvs = [], [], [], [], [], []
+    vertices, counts, indices, normals, corner_uvs, vertex_uvs, edges = [], [], [], [], [], [], []
     offset = added = 0
     for (_, mesh, world_vertices, world_normals), has_uvs in zip(parts, with_uvs):
         uv = next(iter(mesh.uvs.values())) if has_uvs else None
@@ -102,11 +105,24 @@ def save(
             if write_normals:
                 normals.append(columns[2][first])
             indices.append(inverse.reshape(-1) + offset)
+            new_index = np.full(mesh.n_vertices, -1, dtype=np.int64)  # each vertex's first copy
+            new_index[source[::-1]] = np.arange(len(first))[::-1]
+            if mesh.edges is not None and len(mesh.edges):  # edge vertices no face uses are kept, after the rest
+                loose = np.setdiff1d(np.unique(mesh.edges), source)
+                new_index[loose] = len(first) + np.arange(len(loose))
+                vertices.append(world_vertices[loose])
+                vertex_uvs.append(np.zeros((len(loose), 2)))
+                if write_normals:
+                    normals.append(_vertex_normals(mesh, world_normals)[loose])
+                edges.append(new_index[mesh.edges] + offset)
+                first = np.concatenate([first, loose])
             offset += len(first)
             added += len(first) - mesh.n_vertices
         else:
             vertices.append(world_vertices)
             indices.append(mesh.face_vertex_indices + offset)
+            if mesh.edges is not None and len(mesh.edges):
+                edges.append(mesh.edges.astype(np.int64) + offset)
             offset += mesh.n_vertices
             if write_normals:
                 normals.append(_vertex_normals(mesh, world_normals))
@@ -120,6 +136,7 @@ def save(
     normals = np.concatenate(normals) if write_normals else None
     uvs = np.concatenate(corner_uvs) if corner_uvs else None
     vertex_uvs = np.concatenate(vertex_uvs) if vertex_uvs else None
+    edges = np.concatenate(edges) if edges else None
 
     real = "double" if double else "float"
     count_type = "uchar" if counts.max(initial=0) < 256 else "int"
@@ -132,6 +149,8 @@ def save(
     header += [f"element face {len(counts)}", f"property list {count_type} int vertex_indices"]
     if uvs is not None:
         header.append(f"property list {count_type} {real} texcoord")
+    if edges is not None:
+        header += [f"element edge {len(edges)}", "property int vertex1", "property int vertex2"]
     header.append("end_header")
 
     vertex_data = np.hstack([a for a in (vertices, normals, vertex_uvs) if a is not None])
@@ -141,6 +160,8 @@ def save(
             _write_ascii(f, vertex_data, counts, indices, uvs)
         else:
             _write_binary(f, vertex_data, counts, indices, uvs, "<f8" if double else "<f4", _TYPES[count_type])
+        if edges is not None:
+            f.write("".join(f"{a} {b}\n" for a, b in edges).encode("ascii") if ascii else edges.astype("<i4").tobytes())
 
 
 def _save_splats(scene: Scene, path, *, ascii: bool, double: bool, meters_per_unit: float | None) -> None:
@@ -281,7 +302,11 @@ def load(path: str | os.PathLike) -> Scene:
     positions = np.stack([np.asarray(vertex[a], dtype=np.float64) for a in "xyz"], axis=1)
     counts = np.array([len(i) for i in index_lists], dtype=np.int32)
     indices = np.concatenate(index_lists).astype(np.int32) if len(index_lists) else np.zeros(0, np.int32)
-    mesh = Mesh(Path(path).stem, positions, counts, indices)
+    edge = values.get("edge", {})
+    edges = None
+    if "vertex1" in edge and "vertex2" in edge:
+        edges = np.stack([np.asarray(edge["vertex1"]), np.asarray(edge["vertex2"])], axis=1).astype(np.int32)
+    mesh = Mesh(Path(path).stem, positions, counts, indices, edges=edges)
 
     if all(a in vertex for a in ("nx", "ny", "nz")):
         mesh.normals = Primvar(np.stack([np.asarray(vertex[a], np.float64) for a in ("nx", "ny", "nz")], axis=1), "vertex")

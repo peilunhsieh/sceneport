@@ -160,10 +160,26 @@ def _transform_props(t: Transform) -> Properties70:
     return props
 
 
+def _edge_corners(pvi: np.ndarray) -> np.ndarray:
+    """FBX's Edges array: each distinct edge once, as the index of the polygon corner it starts at (the edge
+    runs to the polygon's next corner), in corner order, as Blender writes it."""
+    ends = pvi < 0
+    vertices = np.where(ends, ~pvi, pvi).astype(np.int64)
+    starts = np.concatenate([[0], np.flatnonzero(ends)[:-1] + 1])  # each polygon's first corner
+    following = np.arange(1, len(pvi) + 1)
+    following[ends] = starts  # a polygon's last corner leads back to its first
+    pairs = np.sort(np.column_stack([vertices, vertices[following]]), axis=1)
+    _, first = np.unique(pairs, axis=0, return_index=True)
+    return np.sort(first).astype(np.int32)
+
+
 def _add_geometry(doc: FBXDocument, mesh: Mesh, with_materials: bool) -> tuple[FBXObject, dict[str, FBXObject]]:
     mesh.validate()
-    pvi = mesh.face_vertex_indices.copy()
-    ends = np.cumsum(mesh.face_vertex_counts) - 1
+    # Loose edges follow the faces as 2-vertex polygons, as Blender writes (and reads) them; the layers
+    # get zero entries for their corners and polygons, so every layer covers every polygon.
+    edges = mesh.edges if mesh.edges is not None else np.zeros((0, 2), dtype=np.int32)
+    pvi = np.concatenate([mesh.face_vertex_indices, edges.reshape(-1)]).astype(np.int32)
+    ends = np.cumsum(np.concatenate([mesh.face_vertex_counts, np.full(len(edges), 2)])).astype(np.int64) - 1
     pvi[ends] = ~pvi[ends]
 
     children = [
@@ -171,16 +187,19 @@ def _add_geometry(doc: FBXDocument, mesh: Mesh, with_materials: bool) -> tuple[F
         FBXNode("Vertices", [Prop("d", mesh.vertices.reshape(-1))]),
         FBXNode("PolygonVertexIndex", [Prop("i", pvi)]),
     ]
+    if len(edges):  # Blender's importer makes loose edges only from the Edges array
+        children.append(FBXNode("Edges", [Prop("i", _edge_corners(pvi))]))
     # Layer 0 holds the normals and the first UV set; layer i holds UV set i.
     table: list[list[tuple[str, int]]] = [[] for _ in range(max(1, len(mesh.uvs)))]
     if mesh.normals is not None:
-        children.append(layers.write_layer(layers.NORMAL, 0, "", mesh.normals))
+        children.append(layers.write_layer(layers.NORMAL, 0, "", layers.padded(mesh.normals, 2 * len(edges), len(edges))))
         table[0].append((layers.NORMAL.element, 0))
     for i, (name, primvar) in enumerate(mesh.uvs.items()):
-        children.append(layers.write_layer(layers.UV, i, name, primvar))
+        children.append(layers.write_layer(layers.UV, i, name, layers.padded(primvar, 2 * len(edges), len(edges))))
         table[i].append((layers.UV.element, i))
     if with_materials:
-        children.append(material_layer(mesh.material_indices))
+        slots = mesh.material_indices
+        children.append(material_layer(None if slots is None else np.concatenate([slots, np.zeros(len(edges), np.int32)])))
         table[0].append(("LayerElementMaterial", 0))
     if any(table):
         children += layers.write_layer_table(table)

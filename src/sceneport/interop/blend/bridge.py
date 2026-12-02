@@ -61,7 +61,7 @@ def inspect_blend(payload: dict) -> dict:
     parent (and parent bone), rotation mode and world matrix; for meshes their points, faces, corner
     normals, UV maps, shape keys (points, value, slider range), vertex groups, modifiers and evaluated
     world-space points (shape keys and armatures applied); for armatures their bones (parent, length,
-    rest matrix and posed matrix, in armature space); for point clouds their type (Blender 5.3+) and
+    rest matrix and posed matrix, in armature space); for hair curves their points and point counts; for point clouds their type (Blender 5.3+) and
     attributes ({name: (data type, values)}). Returns {"objects": [...], "collections": the scene
     collection's tree (name, objects, hide_render, hide_viewport, color_tag, children), "scene": fps and
     frame range, "actions": names, fake users, slots and F-curve paths, "world": the World's nodes,
@@ -119,6 +119,9 @@ def inspect_blend(payload: dict) -> dict:
         if obj.type == "POINTCLOUD":
             info["pointcloud_type"] = getattr(obj.data, "type", None)
             info["attributes"] = {a.name: (a.data_type, _attribute_values(a, len(obj.data.points))) for a in obj.data.attributes}
+        if obj.type == "CURVES":  # hair curves: their points and each curve's point count
+            info["curve_points"] = get(obj.data.attributes["position"].data, "vector", 3)
+            info["curve_sizes"] = np.array([c.points_length for c in obj.data.curves], dtype=np.int32)
         if obj.type == "ARMATURE":
             info["bones"] = [
                 {"name": b.name, "parent": b.parent.name if b.parent else None, "length": b.length,
@@ -131,6 +134,7 @@ def inspect_blend(payload: dict) -> dict:
             info["vertices"] = get(mesh.vertices, "co", 3)
             info["face_vertex_counts"] = get(mesh.polygons, "loop_total", 1, np.int32)
             info["face_vertex_indices"] = get(mesh.loops, "vertex_index", 1, np.int32)
+            info["edges"] = get(mesh.edges, "vertices", 2, np.int32)
             info["corner_normals"] = get(mesh.corner_normals, "vector", 3)
             info["custom_normals"] = mesh.has_custom_normals
             info["uvs"] = {layer.name: get(layer.data, "uv", 2) for layer in mesh.uv_layers}
@@ -222,6 +226,16 @@ def import_usd(payload: dict) -> None:
     bpy.ops.wm.save_as_mainfile(filepath=payload["path"], check_existing=False)
 
 
+def import_fbx(payload: dict) -> None:
+    """Import payload["fbx"] with Blender's own FBX importer (into an empty scene) and save it as
+    payload["path"]: what Blender makes of a file sceneport wrote."""
+    import bpy
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.fbx(filepath=payload["fbx"])
+    bpy.ops.wm.save_as_mainfile(filepath=payload["path"], check_existing=False)
+
+
 def _material_summary(material) -> dict:
     """A material's nodes (type, name, settings, unlinked inputs) and links, as plain data."""
     nodes = []
@@ -272,7 +286,7 @@ def render_eevee_center(payload: dict) -> float:
     return float(pixels[12:20, 12:20, :3].mean())
 
 
-ACTIONS = {"ping": ping, "write_blend": write_blend, "inspect_blend": inspect_blend, "import_usd": import_usd,
+ACTIONS = {"ping": ping, "write_blend": write_blend, "inspect_blend": inspect_blend, "import_usd": import_usd, "import_fbx": import_fbx,
            "render_eevee_center": render_eevee_center}
 
 

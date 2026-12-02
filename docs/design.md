@@ -92,6 +92,30 @@ future changes can keep them consistent (or revisit them deliberately).
   vertices at UV/normal seams (vertex count and order change, with a warning);
   `uvs=None` writes no UVs. Binary little-endian by default (`ascii=True`), float32
   coordinates by default (`double=True`).
+- Loose edges (`Mesh.edges`, (E, 2) vertex pairs outside any face, e.g. hair
+  strands) are PLY's `edge` element with int `vertex1`/`vertex2`, Blender's
+  layout (its importer skips faces of fewer than 3 vertices, so 2-vertex faces
+  don't work as lines). With `uvs="vertex"` they follow the split vertices
+  (each to its vertex's first copy), and edge vertices no face uses are kept.
+  OBJ writes them as `l` lines, chaining edges in order into strips (an edge
+  starting where the previous one ended continues its line, so a hair strand is
+  one `l` of 100 indices) and reads each strip back as consecutive edges.
+  .blend gets them as loose edges (added before `update(calc_edges=True)`,
+  which keeps them).
+  FBX writes them as 2-vertex polygons after the faces, as Blender's exporter
+  does, plus the `Edges` array (each distinct edge as the corner starting it),
+  which Blender's importer needs to make loose edges; unlike Blender, the
+  per-corner and per-polygon layers get zero entries for those polygons, so
+  every layer covers every polygon. The reader turns 2-vertex polygons back
+  into edges, with layers padded or not (Blender's aren't).
+  USD meshes have no loose edges, so they become a linear `BasisCurves` prim
+  (USD's type for hair; Blender imports it as a hair Curves object): one curve
+  per strip as for OBJ, its points the strip's vertices (repeated where strips
+  share one; vertices on no edge are dropped, with a warning). A mesh of only
+  edges is the curves prim in its place; one with faces too gets a
+  `<name>_edges` curves prim beside its Mesh prim (with a warning), read back
+  as a node of its own. Curves read back as a mesh with only edges (cubic ones
+  as polylines through their control points, with a warning).
 
 ## Names
 

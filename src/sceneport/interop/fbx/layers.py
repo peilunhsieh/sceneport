@@ -100,6 +100,26 @@ def write_layer_table(layers: list[list[tuple[str, int]]]) -> list[FBXNode]:
     return out
 
 
+def polygon_sizes(geometry: FBXObject) -> np.ndarray:
+    """(P,) vertex count of each polygon in PolygonVertexIndex (a negative index ends a polygon)."""
+    pvi = np.asarray(geometry.child_value("PolygonVertexIndex", np.zeros(0)), dtype=np.int64)
+    return np.diff(np.flatnonzero(pvi < 0), prepend=-1) if len(pvi) else np.zeros(0, dtype=np.int64)
+
+
+def padded(primvar: Primvar, extra_corners: int, extra_polygons: int) -> Primvar:
+    """`primvar` with zero entries for `extra_corners` corners / `extra_polygons` polygons appended after
+    its own (per-corner / per-polygon only), so layers cover loose edges' 2-vertex polygons too."""
+    extra = {"faceVarying": extra_corners, "uniform": extra_polygons}.get(primvar.interpolation, 0)
+    if not extra:
+        return primvar
+    values = np.asarray(primvar.values)
+    if primvar.indices is None:
+        return Primvar(np.concatenate([values, np.zeros((extra, *values.shape[1:]))]), primvar.interpolation)
+    if not len(values):
+        values = np.zeros((1, *values.shape[1:]))
+    return Primvar(values, primvar.interpolation, np.concatenate([primvar.indices, np.zeros(extra, dtype=np.int32)]))
+
+
 def _value(node: FBXNode, child: str, default=None):
     c = node.find(child)
     return default if c is None or not c.props else c.props[0].value

@@ -591,6 +591,9 @@ def _mesh(mesh: Mesh) -> bpy.types.Mesh:
     data.polygons.foreach_set("loop_start", (np.cumsum(counts) - counts).astype(np.int32))  # also right with no faces
     if mesh.material_indices is not None:
         data.polygons.foreach_set("material_index", mesh.material_indices.astype(np.int32))
+    if mesh.edges is not None and len(mesh.edges):  # loose edges; calc_edges keeps them and adds the faces'
+        data.edges.add(len(mesh.edges))
+        data.edges.foreach_set("vertices", mesh.edges.astype(np.int32).ravel())
     data.update(calc_edges=True)
     if data.validate(verbose=False, clean_customdata=False):
         warnings.warn(f"mesh {mesh.name!r}: Blender removed invalid geometry (e.g. repeated corners or faces)")

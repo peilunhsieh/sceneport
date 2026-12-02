@@ -137,11 +137,16 @@ class Mesh:
     material_indices: NDArray[np.int32] | None = None
     # Named vertex groups (e.g. a face or skin region): name -> (N,) weight of each vertex, 0 = not in it.
     vertex_groups: dict[str, NDArray[np.float32]] = field(default_factory=dict)
+    # (E, 2) loose edges (pairs of vertex indices joined by a line, not part of a face, e.g. hair strands'
+    # segments); None = none. Faces' own edges are implied by the faces and aren't listed.
+    edges: NDArray[np.int32] | None = None
 
     def __post_init__(self):
         self.vertices = np.asarray(self.vertices, dtype=np.float64).reshape(-1, 3)
         self.face_vertex_counts = np.asarray(self.face_vertex_counts, dtype=np.int32)
         self.face_vertex_indices = np.asarray(self.face_vertex_indices, dtype=np.int32)
+        if self.edges is not None:
+            self.edges = np.asarray(self.edges, dtype=np.int32).reshape(-1, 2)
         if self.material_indices is not None:
             self.material_indices = np.asarray(self.material_indices, dtype=np.int32)
         self.vertex_groups = {name: np.asarray(w, dtype=np.float32) for name, w in self.vertex_groups.items()}
@@ -311,6 +316,8 @@ class Mesh:
             raise ValueError(f"mesh {self.name!r}: face_vertex_counts don't add up to face_vertex_indices")
         if self.n_corners and (self.face_vertex_indices.min() < 0 or self.face_vertex_indices.max() >= self.n_vertices):
             raise ValueError(f"mesh {self.name!r}: vertex index out of range")
+        if self.edges is not None and self.edges.size and (self.edges.min() < 0 or self.edges.max() >= self.n_vertices):
+            raise ValueError(f"mesh {self.name!r}: edge vertex index out of range")
         primvars = {"normals": self.normals, **{f"uvs[{k!r}]": v for k, v in self.uvs.items()}}
         for label, pv in primvars.items():
             if pv is None:

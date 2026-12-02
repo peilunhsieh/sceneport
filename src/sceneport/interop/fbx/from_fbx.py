@@ -7,7 +7,7 @@ import warnings
 
 import numpy as np
 
-from ...scene.types import ROTATION_ACTIVE_FIELDS, TRANSFORM_PROPERTIES, Mesh, Node, Scene, Transform
+from ...scene.types import ROTATION_ACTIVE_FIELDS, TRANSFORM_PROPERTIES, Mesh, Node, Primvar, Scene, Transform
 from . import layers
 from .animation import fps_from_settings, read_animations
 from .blendshapes import read_blend_shapes
@@ -102,6 +102,19 @@ def mesh_from_geometry(geom: FBXObject) -> Mesh:
     ends = np.flatnonzero(pvi < 0)
     counts = np.diff(ends, prepend=-1)
     indices = np.where(pvi < 0, ~pvi, pvi)
+    # 2-vertex polygons are loose edges (Blender writes them so); the rest are faces.
+    is_edge = counts == 2
+    is_edge_corner = np.repeat(is_edge, counts)
+    edges = indices[is_edge_corner].reshape(-1, 2) if is_edge.any() else None
+
+    def faces_only(primvar: Primvar) -> Primvar:
+        # Drops the edges' entries from a per-corner / per-polygon layer that has them (Blender's don't).
+        keep = {"faceVarying": ~is_edge_corner, "uniform": ~is_edge}.get(primvar.interpolation)
+        if keep is None or not is_edge.any() or len(primvar) != len(keep):
+            return primvar
+        if primvar.indices is None:
+            return Primvar(primvar.values[keep], primvar.interpolation)
+        return Primvar(primvar.values, primvar.interpolation, primvar.indices[keep])
 
     normals = layers.read_layers(geom, layers.NORMAL)
     uvs = {}
@@ -109,12 +122,13 @@ def mesh_from_geometry(geom: FBXObject) -> Mesh:
         key = name or f"UVMap{i}"
         while key in uvs:
             key += "_"
-        uvs[key] = primvar
+        uvs[key] = faces_only(primvar)
     return Mesh(
         geom.name,
         vertices,
-        counts,
-        indices,
-        normals=normals[0][1] if normals else None,
+        counts[~is_edge],
+        indices[~is_edge_corner],
+        normals=faces_only(normals[0][1]) if normals else None,
         uvs=uvs,
+        edges=edges,
     )

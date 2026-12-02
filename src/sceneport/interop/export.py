@@ -62,6 +62,26 @@ def warn_vertex_groups(scene: Scene, format_name: str) -> None:
         warnings.warn(f"{format_name} can't hold vertex groups; they are not written")
 
 
+def edge_strips(edges: NDArray) -> list[NDArray[np.int64]]:
+    """The edges, in order, as strips of vertex indices (OBJ line strips, USD linear curves): an edge
+    starting where the one before it ended continues that strip, so a strand of K vertices written as
+    its K - 1 edges in order is one strip."""
+    edges = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
+    if not len(edges):
+        return []
+    starts = np.flatnonzero(np.concatenate([[True], edges[1:, 0] != edges[:-1, 1]]))
+    ends = np.append(starts[1:], len(edges))
+    return [np.concatenate([edges[a : a + 1, 0], edges[a:b, 1]]) for a, b in zip(starts, ends)]
+
+
+def strip_edges(counts: NDArray) -> NDArray[np.int64]:
+    """(E, 2) edges between consecutive vertices of strips stored one after another, `counts` vertices each."""
+    counts = np.asarray(counts, dtype=np.int64)
+    last = np.cumsum(counts) - 1  # each strip's last vertex starts no edge
+    starts = np.setdiff1d(np.arange(int(counts.sum())), last[counts > 0])
+    return np.column_stack([starts, starts + 1])
+
+
 def unit_scale(scene: Scene, meters_per_unit: float | None) -> float:
     """Factor from the scene's units to `meters_per_unit` (None: keep the scene's units)."""
     if meters_per_unit is None:

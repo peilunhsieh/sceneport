@@ -84,7 +84,7 @@ from ..scene.camera import Camera
 from ..scene.light import Light
 from ..scene.material import AssetPath, Connection, Material, NodeGraph, Port, ShaderNode
 from ..scene.pbr import NATIVE_SURFACES, native_surface, preview_surface_nodes
-from .export import check_render, texture_path, warn_splats
+from .export import check_render, edge_strips, strip_edges, texture_path, warn_splats
 from .reframe import mirrored_joints, reframe, unmirror
 from .fbx.materials import inferred_fbx_type
 from ..scene.types import BlendShape, Collection, Inbetween, Mesh, Node, Primvar, RenderSettings, Scene, Skin, Transform
@@ -495,6 +495,12 @@ class _Writer:
             # into one object named after the Mesh prim. The mesh's own name is its displayName.
             usd_mesh = self._write_mesh_prim(path.AppendChild(_prim_name(node.name, child_names)), mesh)
             _write_geometric(usd_mesh, node.transform)
+            if mesh.n_faces and mesh.edges is not None and len(mesh.edges):  # a Mesh prim has no loose edges
+                warnings.warn(f"{mesh.name!r}: USD meshes have no loose edges; they are written as a BasisCurves "
+                              "prim beside the mesh, read back as a node of their own")  # fmt: skip
+                curves, _ = _write_curves(self.stage, path.AppendChild(_prim_name(f"{node.name}_edges", child_names)), mesh)
+                _set_display_name(curves.GetPrim(), f"{mesh.name}_edges")
+                _write_geometric(curves, node.transform)
             self.material_users.append((usd_mesh.GetPath(), node, mesh))
             tokens = _write_blend_shape_targets(self.stage, usd_mesh, mesh) if mesh.blend_shapes else []
             if mesh.skin is not None:
@@ -585,14 +591,18 @@ class _Writer:
             usd_mesh = UsdGeom.Mesh(prim)
             usd_mesh.ClearXformOpOrder()
         else:
-            usd_mesh = _write_mesh(self.stage, path, mesh)
+            order = None  # a curves prim's points, as indices of the mesh's vertices
+            if not mesh.n_faces and mesh.edges is not None and len(mesh.edges):  # only loose edges: linear curves
+                usd_mesh, order = _write_curves(self.stage, path, mesh)
+            else:
+                usd_mesh = _write_mesh(self.stage, path, mesh)
             self.written[id(mesh)] = path
             if id(mesh) in self.active_points:  # the rest points (and extent) stay the default value
                 samples = self.active_points[id(mesh)]
                 points_attr, extent_attr = usd_mesh.GetPointsAttr(), usd_mesh.GetExtentAttr()
                 for t, points in zip(samples.times, samples.points):
                     code = _time_code(t, self.fps)
-                    points = np.ascontiguousarray(points, dtype=np.float32)
+                    points = np.ascontiguousarray(points if order is None else points[order], dtype=np.float32)
                     points_attr.Set(Vt.Vec3fArray.FromNumpy(points), code)
                     if len(points):  # the extent must follow the points, or viewers cull the mesh (Quick Look does)
                         extent_attr.Set(Vt.Vec3fArray.FromNumpy(np.stack([points.min(0), points.max(0)])), code)
@@ -1179,6 +1189,46 @@ def _write_mesh(stage: Usd.Stage, path: Sdf.Path, mesh: Mesh) -> UsdGeom.Mesh:
     return usd_mesh
 
 
+def _write_curves(stage: Usd.Stage, path: Sdf.Path, mesh: Mesh) -> tuple[UsdGeom.BasisCurves, NDArray[np.int64]]:
+    """The mesh's loose edges as linear BasisCurves: one curve per strip of edges (edge_strips), its points
+    the strip's vertices in order (a vertex on several strips is repeated). Returns the prim and the
+    points as indices of the mesh's vertices."""
+    mesh.validate()
+    strips = edge_strips(mesh.edges)
+    order = np.concatenate(strips)
+    if len(np.unique(order)) < mesh.n_vertices:
+        warnings.warn(f"{mesh.name!r}: vertices on no edge aren't written (USD curves hold only their points)")
+    curves = UsdGeom.BasisCurves.Define(stage, path)
+    curves.CreateTypeAttr(UsdGeom.Tokens.linear)
+    curves.CreateWrapAttr(UsdGeom.Tokens.nonperiodic)
+    curves.CreateCurveVertexCountsAttr(Vt.IntArray.FromNumpy(np.array([len(s) for s in strips], dtype=np.int32)))
+    points = np.ascontiguousarray(mesh.vertices[order], dtype=np.float32)
+    curves.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(points))
+    curves.CreateExtentAttr(Vt.Vec3fArray.FromNumpy(np.stack([points.min(0), points.max(0)])))
+    for what, present in (("normals", mesh.normals is not None), ("UVs", bool(mesh.uvs)), ("vertex groups", bool(mesh.vertex_groups)),
+                          ("blend shapes", bool(mesh.blend_shapes))):  # fmt: skip
+        if present:
+            warnings.warn(f"{mesh.name!r}: {what} aren't written with its edges (USD curves)")
+    return curves, order
+
+
+def _read_curves(prim: Usd.Prim) -> Mesh:
+    """BasisCurves as a mesh of loose edges: its points as vertices, an edge between consecutive points of
+    each curve (a periodic curve closes back to its first point). Cubic curves give the polylines
+    through their control points."""
+    curves = UsdGeom.BasisCurves(prim)
+    vertices = _array(curves.GetPointsAttr().Get(_TIME), np.float64).reshape(-1, 3)
+    counts = _array(curves.GetCurveVertexCountsAttr().Get(_TIME), np.int64)
+    if curves.GetTypeAttr().Get(_TIME) != UsdGeom.Tokens.linear:
+        warnings.warn(f"{prim.GetPath()}: cubic curves are read as polylines through their control points")
+    edges = strip_edges(counts)
+    if curves.GetWrapAttr().Get(_TIME) == UsdGeom.Tokens.periodic:
+        first = np.cumsum(counts) - counts
+        closing = np.column_stack([first + counts - 1, first])[counts > 2]
+        edges = np.concatenate([edges, closing])
+    return Mesh(_display_name(prim), vertices, [], [], edges=edges)
+
+
 def _shape_tokens(mesh: Mesh) -> list[str]:
     """Valid, unique names for the mesh's blend shapes: BlendShape prim names and skel:blendShapes tokens."""
     taken: set[str] = set()
@@ -1343,13 +1393,13 @@ class _Reader:
         siblings.append(node)
         self.nodes_by_path[prim.GetPath()] = [node]
         self.read_node_samples(UsdGeom.Xformable(prim), node)
-        if prim.IsA(UsdGeom.Mesh):
+        if prim.IsA(UsdGeom.Mesh) or prim.IsA(UsdGeom.BasisCurves):
             node.mesh = self.get_mesh(prim)
             node.materials = self.read_material_slots(prim, node.mesh)
         else:
             # A leaf Mesh child is the node's own geometry, with its transform as the geometric transform.
             for child in children:
-                if child.IsA(UsdGeom.Mesh) and not _xformable_children(child):
+                if (child.IsA(UsdGeom.Mesh) or child.IsA(UsdGeom.BasisCurves)) and not _xformable_children(child):
                     node.mesh = self.get_mesh(child)
                     node.materials = self.read_material_slots(child, node.mesh)
                     _set_geometric(node.transform, _read_transform(UsdGeom.Xformable(child)))
@@ -1416,7 +1466,7 @@ class _Reader:
             for ref in refs.GetAddedOrExplicitItems():
                 if not ref.assetPath and ref.primPath in self.meshes:
                     return self.meshes[ref.primPath]
-        mesh = self.meshes[prim.GetPath()] = _read_mesh(prim)
+        mesh = self.meshes[prim.GetPath()] = _read_mesh(prim) if prim.IsA(UsdGeom.Mesh) else _read_curves(prim)
         if (samples := _read_point_samples(prim, mesh, self.fps)) is not None:
             self.point_samples.append(samples)
         binding = UsdSkel.BindingAPI(prim)
