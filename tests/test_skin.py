@@ -8,7 +8,7 @@ from sceneport.interop.fbx.binary import dumps, loads
 from sceneport.interop.fbx.document import FBXDocument
 from sceneport.interop.fbx.skin import matrix_from_fbx
 from sceneport.interop.usd import scene_from_stage, stage_from_scene
-from sceneport.scene import Mesh, Node, Scene, Skin, Transform
+from sceneport.scene import BlendShape, Mesh, Node, Scene, Skin, Transform
 from helpers import rig_scene
 
 
@@ -167,6 +167,29 @@ def test_usd_skelroot_at_common_ancestor():
     assert stage.GetPrimAtPath("/character").GetTypeName() == "SkelRoot"
     assert not stage.GetPrimAtPath("/SkelRoot")
     assert_skins_equal(rig_scene().meshes[0].skin, scene_from_stage(stage).meshes[0].skin, atol=1e-12)
+
+
+def test_usd_skelroots_dont_nest():
+    # A second mesh skinned to the character's skeleton from outside the character (the common ancestor is
+    # "body"), and an unskinned blend shape mesh inside: only "body" is a SkelRoot, the rest are Xforms.
+    scene = rig_scene(shared_parent=True)
+    character = scene.nodes[0]
+    strip = scene.meshes[0]
+    copy = Mesh("Copy", strip.vertices.copy(), strip.face_vertex_counts, strip.face_vertex_indices)
+    copy.skin = Skin(list(strip.skin.joints), strip.skin.joint_indices, strip.skin.joint_weights,
+                     strip.skin.inverse_bind, np.eye(4))  # fmt: skip
+    prop = Mesh("Prop", strip.vertices.copy(), strip.face_vertex_counts, strip.face_vertex_indices)
+    prop.blend_shapes = [BlendShape("Bend", [[0, 0, 1]], indices=[0], weight=0.25)]
+    character.add(Node("prop", mesh=prop))
+    scene.nodes = [Node("body", children=[character, Node("copy", mesh=copy)])]
+
+    stage = stage_from_scene(scene)
+    skel_roots = [str(prim.GetPath()) for prim in stage.Traverse() if prim.IsA(UsdSkel.Root)]
+    assert skel_roots == ["/body"]
+    back = scene_from_stage(stage)
+    assert_skins_equal(strip.skin, back.find("strip").mesh.skin, atol=1e-12)
+    assert_skins_equal(copy.skin, back.find("copy").mesh.skin, atol=1e-12)
+    assert back.find("prop").mesh.blend_shapes[0].weight == 0.25  # from its own jointless skeleton
 
 
 def test_usd_skinning_matches_usdskel():

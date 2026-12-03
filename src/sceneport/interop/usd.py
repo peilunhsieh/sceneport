@@ -22,7 +22,9 @@ their first xformOp places them at their joint's rest pose and customData names
 the joint, so they are re-attached on load. A skinned mesh binds with skel:joints
 (its own joint order), jointIndices/jointWeights and geomBindTransform. Mesh and
 Skeleton need a common SkelRoot: their nearest shared ancestor, or a generated
-wrapper (tagged in customData and dropped again on load).
+wrapper (tagged in customData and dropped again on load). SkelRoots don't nest:
+one inside another (or inside the wrapper) is written as a plain Xform, since the
+outer one already covers it.
 
 Reading: composed stages (references, payloads, instances) are read through
 usd-core. Xformable prims become Nodes; other prims (Scope, Material, ...) are
@@ -357,6 +359,14 @@ class _Writer:
                 for root in (mesh_chain[0], skel_chain[0] if skel_chain else plan.roots[0]):
                     if root not in self.wrapped:
                         self.wrapped.append(root)
+        # Unskinned blend shape meshes' nodes hold their own jointless Skeleton, so they need a SkelRoot too.
+        self.skel_roots |= {n for n in self.parents if n.mesh is not None and n.mesh.blend_shapes and n.mesh.skin is None}
+        # SkelRoots don't nest: only the outermost are kept (those under another, or under a generated wrapper,
+        # are plain Xforms, inside the outer one's scope).
+        self.skel_roots = {
+            n for n in self.skel_roots
+            if n not in self.wrapped and not any(a in self.skel_roots or a in self.wrapped for a in self._ancestors(n)[:-1])
+        }
 
     # writing
 
@@ -461,7 +471,7 @@ class _Writer:
         self.node_paths[node] = path
         mesh = node.mesh
         own_skeleton = mesh is not None and bool(mesh.blend_shapes) and mesh.skin is None
-        prim_type = UsdSkel.Root if own_skeleton or node in self.skel_roots else UsdGeom.Xform
+        prim_type = UsdSkel.Root if node in self.skel_roots else UsdGeom.Xform
         light_schema = LIGHT_SCHEMAS[node.light.type] if node.light is not None else None
         special = {UsdGeom.Camera: node.camera, light_schema: node.light}  # schemas a node's own prim can be
         for schema, value in special.items():
